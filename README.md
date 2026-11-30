@@ -67,10 +67,10 @@ review config and prompts.
          CODEX_AUTH_DOT_JSON: ${{ secrets.CODEX_AUTH_DOT_JSON }}
    ```
 
-   A called workflow's permissions can't exceed the caller's, so grant at
-   least `contents: read`, `issues: write` and `pull-requests: write`. The
-   shared workflow no longer requests `id-token: write`; existing callers that
-   grant it need no change. `edited` reruns
+   A called workflow's permissions can't exceed the caller's, so grant all
+   four. Revisions after the base-commit change (PR #13) no longer request
+   `id-token: write`; keep granting it until the `v1` you call includes that
+   change, after which it is optional. `edited` reruns
    the reviews when the title, body or base changes; closed PRs are skipped.
 
    Optional inputs: `config_path` (default `.github/review-agents.json`),
@@ -82,7 +82,8 @@ review config and prompts.
    directory to the path for the review step with
    `echo "$dir" >> "$GITHUB_PATH"`. The base branch's copy of the script runs
    (from a temporary path, so don't rely on `$0`), from the repository root of
-   the PR checkout; a PR that adds or changes it takes effect once merged.
+   the PR checkout. A PR that changes the script is set up with the base
+   branch's version; a PR that adds it skips setup with a warning.
 
    **`block_on_severity`** turns review into a merge gate: the review job
    fails when a reviewer reports a `### [CRITICAL]` or `### [HIGH]` finding
@@ -152,9 +153,12 @@ review config and prompts.
 
    **The config and prompts are read from the PR's base commit**, not from the
    PR, so a PR cannot rewrite its own reviewer's instructions. A PR that adds
-   or changes an agent or a prompt is reviewed with the base branch's versions,
-   and its changes apply to PRs opened after it merges. A PR that adds
-   `review-agents.json` for the first time gets a warning and no review.
+   or changes an agent or a prompt is reviewed with the base branch's versions.
+   Once it merges, its changes apply to any review run whose base commit
+   includes them, which can include later pushes to PRs that are already open.
+   A PR that adds `review-agents.json` for the first time gets a warning and no
+   review. A config or prompt that exists on the base branch but is a symlink
+   fails the review.
 
 ### Review output format
 
@@ -214,17 +218,16 @@ What limits that exposure:
 - The Codex session is written to `~/.codex/auth.json` just before the review
   step and removed after it, whatever the outcome. The secret is in the
   environment of the inject step only.
-- Claude's commands run with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, which
-  strips the Claude and GitHub tokens from their environment. It is best
-  effort: slim has no bubblewrap, so a command can still read its parent
-  process's environment.
-- Checkouts don't persist a git credential, and the Claude job no longer
+- Checkouts don't persist a git credential. The Claude action still writes the
+  job token into the origin URL for its own use. The Claude job no longer
   requests `id-token: write`.
 
 What it doesn't stop: the PR's own diff, files and code still reach a reviewer
 that holds a credential and can run commands, so prompt injection in the PR,
-or a reviewer running the PR's code, can still read the Codex session or the
-Claude token. And on `pull_request` the caller stub itself comes from the PR,
+or a reviewer running the PR's code, can still read the Codex session, or the
+Claude token and job token from the Claude process's environment. Claude
+Code's subprocess environment scrub would hide those, but it requires
+bubblewrap, which slim lacks: with the scrub on, Claude Code refuses to start. And on `pull_request` the caller stub itself comes from the PR,
 so a write-access author can edit it to send the secrets anywhere without
 involving the reviewer at all.
 

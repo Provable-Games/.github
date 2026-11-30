@@ -19,10 +19,9 @@ name: Code Review (reusable)
 # agents config, each prompt_file and the setup_script are read from the PR's
 # base commit (github.event.pull_request.base.sha), so a PR that changes them
 # takes effect only once merged. prompt_file must be a regular file under
-# .github/prompts/. Credentials sit on disk only for the review step, the
-# Claude reviewer's subprocesses get a scrubbed environment, and checkouts keep
-# no git credential. The PR diff itself still reaches a reviewer that holds a
-# credential; see the README's "Reviewer access and runners".
+# .github/prompts/. The Codex session sits on disk only for the review step,
+# and checkouts keep no git credential. The PR diff itself still reaches a
+# reviewer that holds a credential; see the README's "Reviewer access and runners".
 #
 # Usage from a caller repo: see the README's caller example (.github/workflows/pr-review.yml),
 # which grants the job permissions and passes the two review secrets.
@@ -103,44 +102,52 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # True when PATH is a regular file (not a symlink, directory or submodule) in the base commit.
-          # ls-tree never follows a symlinked directory, so nothing outside the tree is reachable.
-          base_regular_file() {
-            local entry mode type
-            entry=$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$1" 2>/dev/null) || return 1
+          # Prints the blob id of PATH in REV when it is a regular file there: not a symlink,
+          # directory or submodule. ls-tree never follows a symlink, so nothing outside the tree
+          # is reachable, and reading the printed blob reads exactly what was checked.
+          regular_blob() {
+            local entry mode type oid
+            entry=$(git --literal-pathspecs ls-tree "$1" -- "$2" 2>/dev/null) || return 1
             [ -n "$entry" ] && [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
-            read -r mode type _ <<< "$entry"
-            [ "$type" = blob ] && { [ "$mode" = 100644 ] || [ "$mode" = 100755 ]; }
-          }
-          no_reviews() {
-            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
-            echo "has-reviews=false" >> "$GITHUB_OUTPUT"
+            read -r mode type oid _ <<< "$entry"
+            [ "$type" = blob ] && { [ "$mode" = 100644 ] || [ "$mode" = 100755 ]; } && echo "$oid"
           }
           # The config comes from the base commit, not the PR, so a PR cannot choose its own
-          # reviewer instructions. A PR that adds the config is reviewed once it is merged.
-          if ! base_regular_file "$CONFIG_PATH"; then
-            if [ -e "$CONFIG_PATH" ]; then
-              echo "::warning title=Review config not on the base branch::$CONFIG_PATH is not a regular file in the base commit ${BASE_SHA:0:7}. Reviews use the base branch's config, so they start once this is merged."
-              no_reviews
+          # reviewer instructions. Only a PR that adds the config skips review, with a warning.
+          if ! CONFIG_BLOB=$(regular_blob "$BASE_SHA" "$CONFIG_PATH"); then
+            if [ -z "$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$CONFIG_PATH" 2>/dev/null)" ] \
+              && regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
+              echo "::warning title=Review config not on the base branch::$CONFIG_PATH is added by this PR. Reviews use the base branch's config, so they start once it is merged."
+              echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+              echo "has-reviews=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "::error::config file not found: $CONFIG_PATH"
+            echo "::error::config file not found: $CONFIG_PATH must be a regular file (not a symlink) in the base commit ${BASE_SHA:0:7}."
             exit 1
           fi
           CONFIG_FILE="$RUNNER_TEMP/review-agents.json"
-          git show "$BASE_SHA:$CONFIG_PATH" > "$CONFIG_FILE"
+          git cat-file blob "$CONFIG_BLOB" > "$CONFIG_FILE"
           # prompt_file must name a regular file under .github/prompts/ in the base commit: no
-          # absolute path, no . or .. segment, no symlink. The review jobs read it from there too.
+          # absolute path, no . or .. segment, no symlink. Each agent carries the checked blob id
+          # (prompt_blob) to the review jobs, which read that blob rather than the path.
           bad=0
-          while IFS=$'\t' read -r agent prompt; do
-            if ! [[ "$prompt" =~ ^\.github/prompts/[^/] ]] || [[ "$prompt" =~ (^|/)\.{1,2}(/|$) ]] \
-              || [[ "$prompt" == *//* ]] || [[ "$prompt" == */ ]] || ! base_regular_file "$prompt"; then
+          blobs=()
+          count=$(jq '.agents | length' "$CONFIG_FILE")
+          for ((i = 0; i < count; i++)); do
+            agent=$(jq -r --argjson i "$i" '.agents[$i] | (.agent_id // .agent_name // "#\($i)") | tostring | gsub("[[:cntrl:]]"; " ")' "$CONFIG_FILE")
+            prompt=$(jq -r --argjson i "$i" '.agents[$i].prompt_file | if type == "string" and (test("[[:cntrl:]]") | not) then . else "" end' "$CONFIG_FILE")
+            if [[ "$prompt" =~ ^\.github/prompts/[^/] ]] && ! [[ "$prompt" =~ (^|/)\.{1,2}(/|$) ]] \
+              && [[ "$prompt" != *//* ]] && [[ "$prompt" != */ ]] && blob=$(regular_blob "$BASE_SHA" "$prompt"); then
+              blobs+=("$blob")
+            else
               echo "::error title=Invalid prompt_file::Agent '$agent': prompt_file '$prompt' must be a regular file under .github/prompts/ on the base branch."
               bad=1
             fi
-          done < <(jq -r '.agents[] | [(.agent_id // .agent_name // "?" | tostring | gsub("[[:cntrl:]]"; " ")), (.prompt_file | if type == "string" and (test("[[:cntrl:]]") | not) then . else "" end)]
-                          | @tsv' "$CONFIG_FILE")
+          done
           [ "$bad" = 0 ] || exit 1
+          jq --argjson blobs "$(printf '%s\n' "${blobs[@]}" | jq -R . | jq -s -c 'map(select(length > 0))')" \
+            '.agents |= [to_entries[] | .value + {prompt_blob: $blobs[.key]}]' "$CONFIG_FILE" > "$CONFIG_FILE.tmp"
+          mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
           # A file, not an argument: one argument is capped at 128 KiB, which a large PR exceeds.
           git diff --name-only "$BASE_SHA...$HEAD_SHA" \
             | jq -R -s 'split("\n") | map(select(length > 0))' > "$RUNNER_TEMP/changed-files.json"
@@ -247,19 +254,25 @@ jobs:
         # before the reviewer gets its credential.
         run: |
           entry=$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$SETUP_SCRIPT" 2>/dev/null || true)
-          read -r mode type _ <<< "$entry" || true
-          if [ "$(printf '%s\n' "$entry" | grep -c .)" != 1 ] || [ "$type" != blob ] \
-            || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; }; then
-            echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is not a regular file in the base commit ${BASE_SHA:0:7}; skipping setup. The base branch's copy runs, so a new script runs once merged."
+          read -r mode type oid _ <<< "$entry" || true
+          if [ -z "$entry" ] && [ -z "$(git --literal-pathspecs ls-tree HEAD -- "$SETUP_SCRIPT" 2>/dev/null)" ]; then
+            echo "::error::setup script not found: $SETUP_SCRIPT"
+            exit 1
+          elif [ -z "$entry" ]; then
+            echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
             exit 0
+          elif [ "$(printf '%s\n' "$entry" | wc -l)" -ne 1 ] || [ "$type" != blob ] \
+            || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; }; then
+            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink) in the base commit ${BASE_SHA:0:7}."
+            exit 1
           fi
-          git show "$BASE_SHA:$SETUP_SCRIPT" > "$RUNNER_TEMP/review-setup.sh"
+          git cat-file blob "$oid" > "$RUNNER_TEMP/review-setup.sh"
           bash "$RUNNER_TEMP/review-setup.sh"
 
       - name: Build review prompt
         id: build-prompt
         env:
-          PROMPT_FILE: ${{ matrix.prompt_file }}
+          PROMPT_BLOB: ${{ matrix.prompt_blob }}
           DIFF_PATHS_STR: ${{ matrix.diff_paths_str }}
           EXCLUDE_PATHS_STR: ${{ matrix.exclude_paths_str }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -275,8 +288,8 @@ jobs:
           COMMENT_HEADER="${REVIEW_MODEL}-${REVIEW_EFFORT} Code Review: [${HEAD_SHA:0:7}](${GITHUB_SERVER_URL}/${REPOSITORY}/commit/${HEAD_SHA})"
           git diff --name-only "$BASE_SHA...$HEAD_SHA" -- $DIFF_PATHS_STR $EXCLUDE_PATHS_STR > /tmp/scoped-files.txt
           {
-            # From the base commit; the changes job checked it is a regular file under .github/prompts/.
-            git show "$BASE_SHA:$PROMPT_FILE"
+            # The base commit's prompt_file, as checked by the changes job.
+            git cat-file blob "$PROMPT_BLOB"
             echo ""
             echo "---"
             echo ""
@@ -314,10 +327,6 @@ jobs:
       - name: Run Claude Code Review
         id: claude-review
         uses: anthropics/claude-code-action@v1
-        env:
-          # Strips the Claude and GitHub tokens from the environment of every command the reviewer
-          # runs (best effort: without bubblewrap a command can still read its parent's environ).
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
         with:
           # The job token instead of the Claude app's OIDC exchange, which skips the review on any PR
           # that changes a workflow file. This workflow posts the comment itself.
@@ -509,18 +518,24 @@ jobs:
         # before the reviewer gets its credential.
         run: |
           entry=$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$SETUP_SCRIPT" 2>/dev/null || true)
-          read -r mode type _ <<< "$entry" || true
-          if [ "$(printf '%s\n' "$entry" | grep -c .)" != 1 ] || [ "$type" != blob ] \
-            || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; }; then
-            echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is not a regular file in the base commit ${BASE_SHA:0:7}; skipping setup. The base branch's copy runs, so a new script runs once merged."
+          read -r mode type oid _ <<< "$entry" || true
+          if [ -z "$entry" ] && [ -z "$(git --literal-pathspecs ls-tree HEAD -- "$SETUP_SCRIPT" 2>/dev/null)" ]; then
+            echo "::error::setup script not found: $SETUP_SCRIPT"
+            exit 1
+          elif [ -z "$entry" ]; then
+            echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
             exit 0
+          elif [ "$(printf '%s\n' "$entry" | wc -l)" -ne 1 ] || [ "$type" != blob ] \
+            || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; }; then
+            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink) in the base commit ${BASE_SHA:0:7}."
+            exit 1
           fi
-          git show "$BASE_SHA:$SETUP_SCRIPT" > "$RUNNER_TEMP/review-setup.sh"
+          git cat-file blob "$oid" > "$RUNNER_TEMP/review-setup.sh"
           bash "$RUNNER_TEMP/review-setup.sh"
 
       - name: Build review prompt
         env:
-          PROMPT_FILE: ${{ matrix.prompt_file }}
+          PROMPT_BLOB: ${{ matrix.prompt_blob }}
           DIFF_PATHS_STR: ${{ matrix.diff_paths_str }}
           EXCLUDE_PATHS_STR: ${{ matrix.exclude_paths_str }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -536,8 +551,8 @@ jobs:
           COMMENT_HEADER="${REVIEW_MODEL}-${REVIEW_EFFORT} Code Review: [${HEAD_SHA:0:7}](${GITHUB_SERVER_URL}/${REPOSITORY}/commit/${HEAD_SHA})"
           git diff --name-only "$BASE_SHA...$HEAD_SHA" -- $DIFF_PATHS_STR $EXCLUDE_PATHS_STR > /tmp/scoped-files.txt
           {
-            # From the base commit; the changes job checked it is a regular file under .github/prompts/.
-            git show "$BASE_SHA:$PROMPT_FILE"
+            # The base commit's prompt_file, as checked by the changes job.
+            git cat-file blob "$PROMPT_BLOB"
             echo ""
             echo "---"
             echo ""
