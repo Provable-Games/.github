@@ -83,7 +83,9 @@ review config and prompts.
    `echo "$dir" >> "$GITHUB_PATH"`. The base branch's copy of the script runs
    (from a temporary path, so don't rely on `$0`), from the repository root of
    the PR checkout. A PR that changes the script is set up with the base
-   branch's version; a PR that adds it skips setup with a warning.
+   branch's version; a PR that adds it skips setup with a warning. The
+   checkout keeps no git credential, so a script that fetches from a private
+   origin must authenticate that fetch itself.
 
    **`block_on_severity`** turns review into a merge gate: the review job
    fails when a reviewer reports a `### [CRITICAL]` or `### [HIGH]` finding
@@ -147,9 +149,11 @@ review config and prompts.
    ```
 
 3. Add the prompt file(s) referenced above (`.github/prompts/sdk-review.md`),
-   containing the review criteria for that scope. `prompt_file` must be a
-   regular file under `.github/prompts/` (no `..`, no symlink); otherwise the
-   review fails with an error naming the agent.
+   containing the review criteria for that scope. `prompt_file` must start
+   with `.github/prompts/` (no leading `./`), contain no `.`, `..` or empty
+   segment and no control character, and name a regular file, not a symlink.
+   Otherwise the review fails with an error naming the agent. Only agents the
+   PR selects are checked.
 
    **The config and prompts are read from the PR's base commit**, not from the
    PR, so a PR cannot rewrite its own reviewer's instructions. A PR that adds
@@ -157,8 +161,9 @@ review config and prompts.
    Once it merges, its changes apply to any review run whose base commit
    includes them, which can include later pushes to PRs that are already open.
    A PR that adds `review-agents.json` for the first time gets a warning and no
-   review. A config or prompt that exists on the base branch but is a symlink
-   fails the review.
+   review, or fails under `block_on_severity`, which fails closed. A config or
+   prompt that exists on the base branch but is a symlink or directory fails
+   the review.
 
 ### Review output format
 

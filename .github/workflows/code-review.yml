@@ -98,56 +98,57 @@ jobs:
       - id: set-matrix
         env:
           CONFIG_PATH: ${{ inputs.config_path }}
+          BLOCK_ON_SEVERITY: ${{ inputs.block_on_severity }}
+          ENABLE_CLAUDE: ${{ inputs.enable_claude }}
+          ENABLE_CODEX: ${{ inputs.enable_codex }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # Looks PATH up in REV exactly: it is made lexically canonical (no symlink resolution), and
+          # the single ls-tree entry must have that same path, so a directory never selects a child.
+          # Sets ENTRY_TYPE ("" when absent), ENTRY_MODE and ENTRY_OID. ls-tree never follows a
+          # symlink, so nothing outside the tree is reachable.
+          tree_entry() {
+            local want list meta entry
+            ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            want=$(realpath -m -s --relative-to=. -- "$2")
+            list="$RUNNER_TEMP/ls-tree.out"
+            git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list" 2>/dev/null || return 0
+            [ -s "$list" ] || return 0
+            if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
+            IFS= read -r -d '' entry < "$list" || true
+            meta=${entry%%$'\t'*}
+            if [ "${entry#*$'\t'}" != "$want" ]; then ENTRY_TYPE=other; return 0; fi
+            read -r ENTRY_MODE ENTRY_TYPE ENTRY_OID <<< "$meta"
+          }
           # Prints the blob id of PATH in REV when it is a regular file there: not a symlink,
-          # directory or submodule. ls-tree never follows a symlink, so nothing outside the tree
-          # is reachable, and reading the printed blob reads exactly what was checked.
+          # directory or submodule. Reading that blob reads exactly what was checked.
           regular_blob() {
-            local entry mode type oid
-            entry=$(git --literal-pathspecs ls-tree "$1" -- "$2" 2>/dev/null) || return 1
-            [ -n "$entry" ] && [ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ] || return 1
-            read -r mode type oid _ <<< "$entry"
-            [ "$type" = blob ] && { [ "$mode" = 100644 ] || [ "$mode" = 100755 ]; } && echo "$oid"
+            tree_entry "$1" "$2"
+            [ "$ENTRY_TYPE" = blob ] && { [ "$ENTRY_MODE" = 100644 ] || [ "$ENTRY_MODE" = 100755 ]; } \
+              && echo "$ENTRY_OID"
           }
           # The config comes from the base commit, not the PR, so a PR cannot choose its own
-          # reviewer instructions. Only a PR that adds the config skips review, with a warning.
+          # reviewer instructions. A PR that adds the config skips review with a warning, or fails
+          # when the severity gate is on, since a skipped job would pass a required check.
           if ! CONFIG_BLOB=$(regular_blob "$BASE_SHA" "$CONFIG_PATH"); then
-            if [ -z "$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$CONFIG_PATH" 2>/dev/null)" ] \
-              && regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
+            tree_entry "$BASE_SHA" "$CONFIG_PATH"
+            if [ -z "$ENTRY_TYPE" ] && regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
+              if [ "$BLOCK_ON_SEVERITY" = true ] && { [ "$ENABLE_CLAUDE" = true ] || [ "$ENABLE_CODEX" = true ]; }; then
+                echo "::error title=Review config not on the base branch::$CONFIG_PATH is added by this PR. Reviews use the base branch's config, so this PR cannot be reviewed, and block_on_severity fails closed."
+                exit 1
+              fi
               echo "::warning title=Review config not on the base branch::$CONFIG_PATH is added by this PR. Reviews use the base branch's config, so they start once it is merged."
               echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
               echo "has-reviews=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "::error::config file not found: $CONFIG_PATH must be a regular file (not a symlink) in the base commit ${BASE_SHA:0:7}."
+            echo "::error::config file not found: $CONFIG_PATH must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
             exit 1
           fi
           CONFIG_FILE="$RUNNER_TEMP/review-agents.json"
           git cat-file blob "$CONFIG_BLOB" > "$CONFIG_FILE"
-          # prompt_file must name a regular file under .github/prompts/ in the base commit: no
-          # absolute path, no . or .. segment, no symlink. Each agent carries the checked blob id
-          # (prompt_blob) to the review jobs, which read that blob rather than the path.
-          bad=0
-          blobs=()
-          count=$(jq '.agents | length' "$CONFIG_FILE")
-          for ((i = 0; i < count; i++)); do
-            agent=$(jq -r --argjson i "$i" '.agents[$i] | (.agent_id // .agent_name // "#\($i)") | tostring | gsub("[[:cntrl:]]"; " ")' "$CONFIG_FILE")
-            prompt=$(jq -r --argjson i "$i" '.agents[$i].prompt_file | if type == "string" and (test("[[:cntrl:]]") | not) then . else "" end' "$CONFIG_FILE")
-            if [[ "$prompt" =~ ^\.github/prompts/[^/] ]] && ! [[ "$prompt" =~ (^|/)\.{1,2}(/|$) ]] \
-              && [[ "$prompt" != *//* ]] && [[ "$prompt" != */ ]] && blob=$(regular_blob "$BASE_SHA" "$prompt"); then
-              blobs+=("$blob")
-            else
-              echo "::error title=Invalid prompt_file::Agent '$agent': prompt_file '$prompt' must be a regular file under .github/prompts/ on the base branch."
-              bad=1
-            fi
-          done
-          [ "$bad" = 0 ] || exit 1
-          jq --argjson blobs "$(printf '%s\n' "${blobs[@]}" | jq -R . | jq -s -c 'map(select(length > 0))')" \
-            '.agents |= [to_entries[] | .value + {prompt_blob: $blobs[.key]}]' "$CONFIG_FILE" > "$CONFIG_FILE.tmp"
-          mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
           # A file, not an argument: one argument is capped at 128 KiB, which a large PR exceeds.
           git diff --name-only "$BASE_SHA...$HEAD_SHA" \
             | jq -R -s 'split("\n") | map(select(length > 0))' > "$RUNNER_TEMP/changed-files.json"
@@ -185,6 +186,27 @@ jobs:
                 }
             ]
           }' "$CONFIG_FILE")
+          # Each selected agent's prompt_file must name a regular file under .github/prompts/ in the
+          # base commit: no absolute path, no . or .. or empty segment, no control character, no
+          # symlink. The matrix carries the checked blob id (prompt_blob), which the review jobs
+          # read instead of the path. Agents this PR doesn't select are not checked.
+          bad=0
+          blobs=()
+          count=$(jq '.include | length' <<< "$MATRIX_JSON")
+          for ((i = 0; i < count; i++)); do
+            agent=$(jq -r --argjson i "$i" '.include[$i] | (.agent_id // .agent_name // "#\($i)") | tostring | gsub("[[:cntrl:]]"; " ")' <<< "$MATRIX_JSON")
+            prompt=$(jq -r --argjson i "$i" '.include[$i].prompt_file | if type == "string" and (test("[[:cntrl:]]") | not) then . else "" end' <<< "$MATRIX_JSON")
+            if [[ "$prompt" =~ ^\.github/prompts/[^/] ]] && ! [[ "$prompt" =~ (^|/)\.{1,2}(/|$) ]] \
+              && [[ "$prompt" != *//* ]] && [[ "$prompt" != */ ]] && blob=$(regular_blob "$BASE_SHA" "$prompt"); then
+              blobs+=("$blob")
+            else
+              echo "::error title=Invalid prompt_file::Agent '$agent': prompt_file '$prompt' must be a regular file under .github/prompts/ on the base branch."
+              bad=1
+            fi
+          done
+          [ "$bad" = 0 ] || exit 1
+          MATRIX_JSON=$(jq -c --argjson blobs "$(printf '%s\n' "${blobs[@]}" | jq -R . | jq -s -c 'map(select(length > 0))')" \
+            '.include |= [to_entries[] | .value + {prompt_blob: $blobs[.key]}]' <<< "$MATRIX_JSON")
           HAS_REVIEWS=$(echo "$MATRIX_JSON" | jq -r 'if (.include | length) > 0 then "true" else "false" end')
           echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
           echo "has-reviews=$HAS_REVIEWS" >> "$GITHUB_OUTPUT"
@@ -253,20 +275,34 @@ jobs:
         # The base branch's copy, like the agents config: a PR cannot change what runs here
         # before the reviewer gets its credential.
         run: |
-          entry=$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$SETUP_SCRIPT" 2>/dev/null || true)
-          read -r mode type oid _ <<< "$entry" || true
-          if [ -z "$entry" ] && [ -z "$(git --literal-pathspecs ls-tree HEAD -- "$SETUP_SCRIPT" 2>/dev/null)" ]; then
-            echo "::error::setup script not found: $SETUP_SCRIPT"
-            exit 1
-          elif [ -z "$entry" ]; then
+          # Same exact lookup as the changes job: a canonical path whose single tree entry matches.
+          tree_entry() {
+            local want list meta entry
+            ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            want=$(realpath -m -s --relative-to=. -- "$2")
+            list="$RUNNER_TEMP/ls-tree.out"
+            git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list" 2>/dev/null || return 0
+            [ -s "$list" ] || return 0
+            if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
+            IFS= read -r -d '' entry < "$list" || true
+            meta=${entry%%$'\t'*}
+            if [ "${entry#*$'\t'}" != "$want" ]; then ENTRY_TYPE=other; return 0; fi
+            read -r ENTRY_MODE ENTRY_TYPE ENTRY_OID <<< "$meta"
+          }
+          tree_entry "$BASE_SHA" "$SETUP_SCRIPT"
+          if [ -z "$ENTRY_TYPE" ]; then
+            tree_entry HEAD "$SETUP_SCRIPT"
+            if [ "$ENTRY_TYPE" != blob ]; then
+              echo "::error::setup script not found: $SETUP_SCRIPT"
+              exit 1
+            fi
             echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
             exit 0
-          elif [ "$(printf '%s\n' "$entry" | wc -l)" -ne 1 ] || [ "$type" != blob ] \
-            || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; }; then
-            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink) in the base commit ${BASE_SHA:0:7}."
+          elif [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
             exit 1
           fi
-          git cat-file blob "$oid" > "$RUNNER_TEMP/review-setup.sh"
+          git cat-file blob "$ENTRY_OID" > "$RUNNER_TEMP/review-setup.sh"
           bash "$RUNNER_TEMP/review-setup.sh"
 
       - name: Build review prompt
@@ -517,20 +553,34 @@ jobs:
         # The base branch's copy, like the agents config: a PR cannot change what runs here
         # before the reviewer gets its credential.
         run: |
-          entry=$(git --literal-pathspecs ls-tree "$BASE_SHA" -- "$SETUP_SCRIPT" 2>/dev/null || true)
-          read -r mode type oid _ <<< "$entry" || true
-          if [ -z "$entry" ] && [ -z "$(git --literal-pathspecs ls-tree HEAD -- "$SETUP_SCRIPT" 2>/dev/null)" ]; then
-            echo "::error::setup script not found: $SETUP_SCRIPT"
-            exit 1
-          elif [ -z "$entry" ]; then
+          # Same exact lookup as the changes job: a canonical path whose single tree entry matches.
+          tree_entry() {
+            local want list meta entry
+            ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            want=$(realpath -m -s --relative-to=. -- "$2")
+            list="$RUNNER_TEMP/ls-tree.out"
+            git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list" 2>/dev/null || return 0
+            [ -s "$list" ] || return 0
+            if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
+            IFS= read -r -d '' entry < "$list" || true
+            meta=${entry%%$'\t'*}
+            if [ "${entry#*$'\t'}" != "$want" ]; then ENTRY_TYPE=other; return 0; fi
+            read -r ENTRY_MODE ENTRY_TYPE ENTRY_OID <<< "$meta"
+          }
+          tree_entry "$BASE_SHA" "$SETUP_SCRIPT"
+          if [ -z "$ENTRY_TYPE" ]; then
+            tree_entry HEAD "$SETUP_SCRIPT"
+            if [ "$ENTRY_TYPE" != blob ]; then
+              echo "::error::setup script not found: $SETUP_SCRIPT"
+              exit 1
+            fi
             echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
             exit 0
-          elif [ "$(printf '%s\n' "$entry" | wc -l)" -ne 1 ] || [ "$type" != blob ] \
-            || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; }; then
-            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink) in the base commit ${BASE_SHA:0:7}."
+          elif [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
             exit 1
           fi
-          git cat-file blob "$oid" > "$RUNNER_TEMP/review-setup.sh"
+          git cat-file blob "$ENTRY_OID" > "$RUNNER_TEMP/review-setup.sh"
           bash "$RUNNER_TEMP/review-setup.sh"
 
       - name: Build review prompt
