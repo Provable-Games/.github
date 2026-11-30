@@ -67,10 +67,8 @@ review config and prompts.
          CODEX_AUTH_DOT_JSON: ${{ secrets.CODEX_AUTH_DOT_JSON }}
    ```
 
-   A called workflow's permissions can't exceed the caller's, so grant all
-   four. Revisions after the base-commit change (PR #13) no longer request
-   `id-token: write`; keep granting it until the `v1` you call includes that
-   change, after which it is optional. `edited` reruns
+   The Claude job requests `id-token: write`, and a called workflow's
+   permissions can't exceed the caller's, so grant all four. `edited` reruns
    the reviews when the title, body or base changes; closed PRs are skipped.
 
    Optional inputs: `config_path` (default `.github/review-agents.json`),
@@ -82,8 +80,9 @@ review config and prompts.
    directory to the path for the review step with
    `echo "$dir" >> "$GITHUB_PATH"`. The base branch's copy of the script runs
    (from a temporary path, so don't rely on `$0`), from the repository root of
-   the PR checkout. A PR that changes the script is set up with the base
-   branch's version; a PR that adds it skips setup with a warning. The
+   the PR checkout, so any helper it calls is the PR's version. A PR that
+   changes the script is set up with the base branch's version; a PR that adds
+   it skips setup with a warning. The
    checkout keeps no git credential, so a script that fetches from a private
    origin must authenticate that fetch itself.
 
@@ -161,9 +160,11 @@ review config and prompts.
    Once it merges, its changes apply to any review run whose base commit
    includes them, which can include later pushes to PRs that are already open.
    A PR that adds `review-agents.json` for the first time gets a warning and no
-   review, or fails under `block_on_severity`, which fails closed. A config or
-   prompt that exists on the base branch but is a symlink or directory fails
-   the review.
+   review, or fails under `block_on_severity`, which fails closed. The same
+   applies to a PR that adds a new agent: its scope is unreviewed until the
+   agent merges, so keep a catch-all agent if that matters. A config or
+   selected prompt that exists on the base branch but is a symlink, directory
+   or invalid path fails the whole review, not just that agent.
 
 ### Review output format
 
@@ -224,8 +225,8 @@ What limits that exposure:
   step and removed after it, whatever the outcome. The secret is in the
   environment of the inject step only.
 - Checkouts don't persist a git credential. The Claude action still writes the
-  job token into the origin URL for its own use. The Claude job no longer
-  requests `id-token: write`.
+  job token into the origin URL for its own use, and strips the OIDC request
+  variables from Claude's environment.
 
 What it doesn't stop: the PR's own diff, files and code still reach a reviewer
 that holds a credential and can run commands, so prompt injection in the PR,

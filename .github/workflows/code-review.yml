@@ -112,9 +112,15 @@ jobs:
           tree_entry() {
             local want list meta entry
             ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            # A control character (say, a trailing newline) would not survive the canonical path.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then ENTRY_TYPE=other; return 0; fi
             want=$(realpath -m -s --relative-to=. -- "$2")
             list="$RUNNER_TEMP/ls-tree.out"
-            git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list" 2>/dev/null || return 0
+            # A failed lookup (an unknown commit, say) stops the step rather than reading as absent.
+            if ! git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list"; then
+              echo "::error::git ls-tree failed for $1:$2"
+              exit 1
+            fi
             [ -s "$list" ] || return 0
             if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
             IFS= read -r -d '' entry < "$list" || true
@@ -227,6 +233,9 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+      # Unused by the review (it passes github_token, and the action strips the OIDC variables
+      # from Claude's environment), but kept so caller setup scripts that use OIDC keep working.
+      id-token: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
@@ -279,9 +288,15 @@ jobs:
           tree_entry() {
             local want list meta entry
             ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            # A control character (say, a trailing newline) would not survive the canonical path.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then ENTRY_TYPE=other; return 0; fi
             want=$(realpath -m -s --relative-to=. -- "$2")
             list="$RUNNER_TEMP/ls-tree.out"
-            git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list" 2>/dev/null || return 0
+            # A failed lookup (an unknown commit, say) stops the step rather than reading as absent.
+            if ! git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list"; then
+              echo "::error::git ls-tree failed for $1:$2"
+              exit 1
+            fi
             [ -s "$list" ] || return 0
             if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
             IFS= read -r -d '' entry < "$list" || true
@@ -292,8 +307,8 @@ jobs:
           tree_entry "$BASE_SHA" "$SETUP_SCRIPT"
           if [ -z "$ENTRY_TYPE" ]; then
             tree_entry HEAD "$SETUP_SCRIPT"
-            if [ "$ENTRY_TYPE" != blob ]; then
-              echo "::error::setup script not found: $SETUP_SCRIPT"
+            if [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+              echo "::error::setup script not found: $SETUP_SCRIPT must be a regular file (not a symlink or directory)."
               exit 1
             fi
             echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
@@ -557,9 +572,15 @@ jobs:
           tree_entry() {
             local want list meta entry
             ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            # A control character (say, a trailing newline) would not survive the canonical path.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then ENTRY_TYPE=other; return 0; fi
             want=$(realpath -m -s --relative-to=. -- "$2")
             list="$RUNNER_TEMP/ls-tree.out"
-            git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list" 2>/dev/null || return 0
+            # A failed lookup (an unknown commit, say) stops the step rather than reading as absent.
+            if ! git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list"; then
+              echo "::error::git ls-tree failed for $1:$2"
+              exit 1
+            fi
             [ -s "$list" ] || return 0
             if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
             IFS= read -r -d '' entry < "$list" || true
@@ -570,8 +591,8 @@ jobs:
           tree_entry "$BASE_SHA" "$SETUP_SCRIPT"
           if [ -z "$ENTRY_TYPE" ]; then
             tree_entry HEAD "$SETUP_SCRIPT"
-            if [ "$ENTRY_TYPE" != blob ]; then
-              echo "::error::setup script not found: $SETUP_SCRIPT"
+            if [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+              echo "::error::setup script not found: $SETUP_SCRIPT must be a regular file (not a symlink or directory)."
               exit 1
             fi
             echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
