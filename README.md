@@ -67,8 +67,10 @@ review config and prompts.
          CODEX_AUTH_DOT_JSON: ${{ secrets.CODEX_AUTH_DOT_JSON }}
    ```
 
-   The Claude job requests `id-token: write`, and a called workflow's
-   permissions can't exceed the caller's, so grant all four. `edited` reruns
+   A called workflow's permissions can't exceed the caller's, so grant at
+   least `contents: read`, `issues: write` and `pull-requests: write`. The
+   shared workflow no longer requests `id-token: write`; existing callers that
+   grant it need no change. `edited` reruns
    the reviews when the title, body or base changes; closed PRs are skipped.
 
    Optional inputs: `config_path` (default `.github/review-agents.json`),
@@ -78,7 +80,9 @@ review config and prompts.
    installs tools reviewers may need for targeted checks, such as Scarb or
    pnpm. It runs in its own step with a 2-minute limit, so add any install
    directory to the path for the review step with
-   `echo "$dir" >> "$GITHUB_PATH"`.
+   `echo "$dir" >> "$GITHUB_PATH"`. The base branch's copy of the script runs
+   (from a temporary path, so don't rely on `$0`), from the repository root of
+   the PR checkout; a PR that adds or changes it takes effect once merged.
 
    **`block_on_severity`** turns review into a merge gate: the review job
    fails when a reviewer reports a `### [CRITICAL]` or `### [HIGH]` finding
@@ -142,7 +146,15 @@ review config and prompts.
    ```
 
 3. Add the prompt file(s) referenced above (`.github/prompts/sdk-review.md`),
-   containing the review criteria for that scope.
+   containing the review criteria for that scope. `prompt_file` must be a
+   regular file under `.github/prompts/` (no `..`, no symlink); otherwise the
+   review fails with an error naming the agent.
+
+   **The config and prompts are read from the PR's base commit**, not from the
+   PR, so a PR cannot rewrite its own reviewer's instructions. A PR that adds
+   or changes an agent or a prompt is reviewed with the base branch's versions,
+   and its changes apply to PRs opened after it merges. A PR that adds
+   `review-agents.json` for the first time gets a warning and no review.
 
 ### Review output format
 
@@ -193,6 +205,28 @@ and run targeted commands or single tests; CI runs the full checks, so they
 don't rerun them. The caller repo's `CLAUDE.md`, settings, hooks and MCP servers
 are not loaded. The accepted risk is that a write-access author can reach a
 review credential; the response is to revoke and rotate it.
+
+What limits that exposure:
+
+- The agents config, prompts and setup script come from the base commit (see
+  above), so a PR can't swap the reviewer's instructions or point a prompt at
+  another file.
+- The Codex session is written to `~/.codex/auth.json` just before the review
+  step and removed after it, whatever the outcome. The secret is in the
+  environment of the inject step only.
+- Claude's commands run with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, which
+  strips the Claude and GitHub tokens from their environment. It is best
+  effort: slim has no bubblewrap, so a command can still read its parent
+  process's environment.
+- Checkouts don't persist a git credential, and the Claude job no longer
+  requests `id-token: write`.
+
+What it doesn't stop: the PR's own diff, files and code still reach a reviewer
+that holds a credential and can run commands, so prompt injection in the PR,
+or a reviewer running the PR's code, can still read the Codex session or the
+Claude token. And on `pull_request` the caller stub itself comes from the PR,
+so a write-access author can edit it to send the secrets anywhere without
+involving the reviewer at all.
 
 Both reviewers run on `ubuntu-slim` with a 15-minute job limit: reviews mostly
 wait on the model API. Slim's container cannot run Codex's sandbox, which is why
