@@ -78,7 +78,13 @@ review config and prompts.
    installs tools reviewers may need for targeted checks, such as Scarb or
    pnpm. It runs in its own step with a 2-minute limit, so add any install
    directory to the path for the review step with
-   `echo "$dir" >> "$GITHUB_PATH"`.
+   `echo "$dir" >> "$GITHUB_PATH"`. The base branch's copy of the script runs
+   (from a temporary path, so don't rely on `$0`), from the repository root of
+   the PR checkout, so any helper it calls is the PR's version. A PR that
+   changes the script is set up with the base branch's version; a PR that adds
+   it skips setup with a warning. The
+   checkout keeps no git credential, so a script that fetches from a private
+   origin must authenticate that fetch itself.
 
    **`block_on_severity`** turns review into a merge gate: the review job
    fails when a reviewer reports a `### [CRITICAL]` or `### [HIGH]` finding
@@ -142,7 +148,27 @@ review config and prompts.
    ```
 
 3. Add the prompt file(s) referenced above (`.github/prompts/sdk-review.md`),
-   containing the review criteria for that scope.
+   containing the review criteria for that scope. `prompt_file` must start
+   with `.github/prompts/` (no leading `./`), contain no `.`, `..` or empty
+   segment and no control character, and name a regular file, not a symlink.
+   Otherwise the review fails with an error naming the agent. Only agents the
+   PR selects are checked.
+
+   **The config and prompts are read from the PR's base commit**, not from the
+   PR, so a PR cannot rewrite its own reviewer's instructions. A PR that adds
+   or changes an agent or a prompt is reviewed with the base branch's versions.
+   Once it merges, its changes apply to any review run whose base commit
+   includes them, which can include later pushes to PRs that are already open.
+   A PR that adds `review-agents.json` for the first time gets a warning and no
+   review, or fails under `block_on_severity`, which fails closed. A PR that
+   removes it, or turns it into a symlink or directory, warns, or fails under
+   `block_on_severity`. Fork PRs are never reviewed, so for them both cases only
+   warn. A PR that adds a new agent is different: its scope is unreviewed until
+   the agent merges, and if no agent on the base branch matches the PR's files,
+   both reviewers skip without a warning, even under `block_on_severity`. Keep a
+   catch-all agent if that matters. A config or
+   selected prompt that exists on the base branch but is a symlink, directory
+   or invalid path fails the whole review, not just that agent.
 
 ### Review output format
 
@@ -193,6 +219,27 @@ and run targeted commands or single tests; CI runs the full checks, so they
 don't rerun them. The caller repo's `CLAUDE.md`, settings, hooks and MCP servers
 are not loaded. The accepted risk is that a write-access author can reach a
 review credential; the response is to revoke and rotate it.
+
+What limits that exposure:
+
+- The agents config, prompts and setup script come from the base commit (see
+  above), so a PR can't swap the reviewer's instructions or point a prompt at
+  another file.
+- The Codex session is written to `~/.codex/auth.json` just before the review
+  step and removed after it, whatever the outcome. The secret is in the
+  environment of the inject step only.
+- Checkouts don't persist a git credential. The Claude action still writes the
+  job token into the origin URL for its own use, and strips the OIDC request
+  variables from Claude's environment.
+
+What it doesn't stop: the PR's own diff, files and code still reach a reviewer
+that holds a credential and can run commands, so prompt injection in the PR,
+or a reviewer running the PR's code, can still read the Codex session, or the
+Claude token and job token from the Claude process's environment. Claude
+Code's subprocess environment scrub would hide those, but it requires
+bubblewrap, which slim lacks: with the scrub on, Claude Code refuses to start. And on `pull_request` the caller stub itself comes from the PR,
+so a write-access author can edit it to send the secrets anywhere without
+involving the reviewer at all.
 
 Both reviewers run on `ubuntu-slim` with a 15-minute job limit: reviews mostly
 wait on the model API. Slim's container cannot run Codex's sandbox, which is why

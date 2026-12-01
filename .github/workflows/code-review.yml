@@ -15,6 +15,14 @@ name: Code Review (reusable)
 # and Agent under dontAsk; Codex: no sandbox, which slim cannot run) so they can
 # investigate with targeted commands; CI, not the reviewer, runs the full checks.
 #
+# Trust: the PR is what is reviewed, never what configures the review. The
+# agents config, each prompt_file and the setup_script are read from the PR's
+# base commit (github.event.pull_request.base.sha), so a PR that changes them
+# takes effect only once merged. prompt_file must be a regular file under
+# .github/prompts/. The Codex session sits on disk only for the review step,
+# and checkouts keep no git credential. The PR diff itself still reaches a
+# reviewer that holds a credential; see the README's "Reviewer access and runners".
+#
 # Usage from a caller repo: see the README's caller example (.github/workflows/pr-review.yml),
 # which grants the job permissions and passes the two review secrets.
 #
@@ -85,18 +93,85 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - id: set-matrix
         env:
-          CONFIG_FILE: ${{ inputs.config_path }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          BLOCK_ON_SEVERITY: ${{ inputs.block_on_severity }}
+          ENABLE_CLAUDE: ${{ inputs.enable_claude }}
+          ENABLE_CODEX: ${{ inputs.enable_codex }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [ ! -f "$CONFIG_FILE" ]; then
-            echo "config file not found: $CONFIG_FILE" >&2
+          # Looks PATH up in REV exactly: it is made lexically canonical (no symlink resolution), and
+          # the single ls-tree entry must have that same path, so a directory never selects a child.
+          # Sets ENTRY_TYPE ("" when absent), ENTRY_MODE and ENTRY_OID. ls-tree never follows a
+          # symlink, so nothing outside the tree is reachable.
+          tree_entry() {
+            local want list meta entry
+            ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            # A control character (say, a trailing newline) would not survive the canonical path.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then ENTRY_TYPE=other; return 0; fi
+            want=$(realpath -m -s --relative-to=. -- "$2")
+            list="$RUNNER_TEMP/ls-tree.out"
+            # A failed lookup (an unknown commit, say) stops the step rather than reading as absent.
+            if ! git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list"; then
+              echo "::error::git ls-tree failed for $1:$2"
+              exit 1
+            fi
+            [ -s "$list" ] || return 0
+            if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
+            IFS= read -r -d '' entry < "$list" || true
+            meta=${entry%%$'\t'*}
+            if [ "${entry#*$'\t'}" != "$want" ]; then ENTRY_TYPE=other; return 0; fi
+            read -r ENTRY_MODE ENTRY_TYPE ENTRY_OID <<< "$meta"
+          }
+          # Prints the blob id of PATH in REV when it is a regular file there: not a symlink,
+          # directory or submodule. Reading that blob reads exactly what was checked.
+          regular_blob() {
+            tree_entry "$1" "$2"
+            [ "$ENTRY_TYPE" = blob ] && { [ "$ENTRY_MODE" = 100644 ] || [ "$ENTRY_MODE" = 100755 ]; } \
+              && echo "$ENTRY_OID"
+          }
+          # The config comes from the base commit, not the PR, so a PR cannot choose its own
+          # reviewer instructions. A PR that adds the config skips review with a warning, or fails
+          # when the severity gate is on, since a skipped job would pass a required check.
+          # Fork PRs are never reviewed (the reviewer jobs skip them), so the gate has nothing to
+          # enforce for them and only warns.
+          GATED=false
+          if [ "$BLOCK_ON_SEVERITY" = true ] && [ "$IS_FORK" != true ] \
+            && { [ "$ENABLE_CLAUDE" = true ] || [ "$ENABLE_CODEX" = true ]; }; then
+            GATED=true
+          fi
+          if ! CONFIG_BLOB=$(regular_blob "$BASE_SHA" "$CONFIG_PATH"); then
+            tree_entry "$BASE_SHA" "$CONFIG_PATH"
+            if [ -z "$ENTRY_TYPE" ] && regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
+              if [ "$GATED" = true ]; then
+                echo "::error title=Review config not on the base branch::$CONFIG_PATH is added by this PR. Reviews use the base branch's config, so this PR cannot be reviewed, and block_on_severity fails closed."
+                exit 1
+              fi
+              echo "::warning title=Review config not on the base branch::$CONFIG_PATH is added by this PR. Reviews use the base branch's config, so they start once it is merged."
+              echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+              echo "has-reviews=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::config file not found: $CONFIG_PATH must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
             exit 1
           fi
+          # A PR that removes the config (or makes it a symlink or directory) would leave every later
+          # PR without one, including the PR that restores it, which the onboarding gate then fails.
+          if ! regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
+            if [ "$GATED" = true ]; then
+              echo "::error title=Review config removed::This PR removes $CONFIG_PATH or makes it something other than a regular file. Under block_on_severity that would fail every later PR, so it fails here instead."
+              exit 1
+            fi
+            echo "::warning title=Review config removed::This PR removes $CONFIG_PATH or makes it something other than a regular file. Once merged, later reviews fail until it is restored."
+          fi
+          CONFIG_FILE="$RUNNER_TEMP/review-agents.json"
+          git cat-file blob "$CONFIG_BLOB" > "$CONFIG_FILE"
           # A file, not an argument: one argument is capped at 128 KiB, which a large PR exceeds.
           git diff --name-only "$BASE_SHA...$HEAD_SHA" \
             | jq -R -s 'split("\n") | map(select(length > 0))' > "$RUNNER_TEMP/changed-files.json"
@@ -134,6 +209,27 @@ jobs:
                 }
             ]
           }' "$CONFIG_FILE")
+          # Each selected agent's prompt_file must name a regular file under .github/prompts/ in the
+          # base commit: no absolute path, no . or .. or empty segment, no control character, no
+          # symlink. The matrix carries the checked blob id (prompt_blob), which the review jobs
+          # read instead of the path. Agents this PR doesn't select are not checked.
+          bad=0
+          blobs=()
+          count=$(jq '.include | length' <<< "$MATRIX_JSON")
+          for ((i = 0; i < count; i++)); do
+            agent=$(jq -r --argjson i "$i" '.include[$i] | (.agent_id // .agent_name // "#\($i)") | tostring | gsub("[[:cntrl:]]"; " ")' <<< "$MATRIX_JSON")
+            prompt=$(jq -r --argjson i "$i" '.include[$i].prompt_file | if type == "string" and (test("[[:cntrl:]]") | not) then . else "" end' <<< "$MATRIX_JSON")
+            if [[ "$prompt" =~ ^\.github/prompts/[^/] ]] && ! [[ "$prompt" =~ (^|/)\.{1,2}(/|$) ]] \
+              && [[ "$prompt" != *//* ]] && [[ "$prompt" != */ ]] && blob=$(regular_blob "$BASE_SHA" "$prompt"); then
+              blobs+=("$blob")
+            else
+              echo "::error title=Invalid prompt_file::Agent '$agent': prompt_file '$prompt' must be a regular file under .github/prompts/ on the base branch."
+              bad=1
+            fi
+          done
+          [ "$bad" = 0 ] || exit 1
+          MATRIX_JSON=$(jq -c --argjson blobs "$(printf '%s\n' "${blobs[@]}" | jq -R . | jq -s -c 'map(select(length > 0))')" \
+            '.include |= [to_entries[] | .value + {prompt_blob: $blobs[.key]}]' <<< "$MATRIX_JSON")
           HAS_REVIEWS=$(echo "$MATRIX_JSON" | jq -r 'if (.include | length) > 0 then "true" else "false" end')
           echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
           echo "has-reviews=$HAS_REVIEWS" >> "$GITHUB_OUTPUT"
@@ -154,6 +250,8 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+      # Unused by the review (it passes github_token, and the action strips the OIDC variables
+      # from Claude's environment), but kept so caller setup scripts that use OIDC keep working.
       id-token: write
     strategy:
       fail-fast: false
@@ -166,9 +264,11 @@ jobs:
             exit 1
           fi
 
+      # No git credential is left in the checkout for the reviewer to read; it needs none.
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch shared review instructions
         timeout-minutes: 1
@@ -197,12 +297,50 @@ jobs:
         timeout-minutes: 2
         env:
           SETUP_SCRIPT: ${{ inputs.setup_script }}
-        run: bash "$SETUP_SCRIPT"
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # The base branch's copy, like the agents config: a PR cannot change what runs here
+        # before the reviewer gets its credential.
+        run: |
+          # Same exact lookup as the changes job: a canonical path whose single tree entry matches.
+          tree_entry() {
+            local want list meta entry
+            ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            # A control character (say, a trailing newline) would not survive the canonical path.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then ENTRY_TYPE=other; return 0; fi
+            want=$(realpath -m -s --relative-to=. -- "$2")
+            list="$RUNNER_TEMP/ls-tree.out"
+            # A failed lookup (an unknown commit, say) stops the step rather than reading as absent.
+            if ! git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list"; then
+              echo "::error::git ls-tree failed for $1:$2"
+              exit 1
+            fi
+            [ -s "$list" ] || return 0
+            if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
+            IFS= read -r -d '' entry < "$list" || true
+            meta=${entry%%$'\t'*}
+            if [ "${entry#*$'\t'}" != "$want" ]; then ENTRY_TYPE=other; return 0; fi
+            read -r ENTRY_MODE ENTRY_TYPE ENTRY_OID <<< "$meta"
+          }
+          tree_entry "$BASE_SHA" "$SETUP_SCRIPT"
+          if [ -z "$ENTRY_TYPE" ]; then
+            tree_entry HEAD "$SETUP_SCRIPT"
+            if [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+              echo "::error::setup script not found: $SETUP_SCRIPT must be a regular file (not a symlink or directory)."
+              exit 1
+            fi
+            echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
+            exit 0
+          elif [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
+            exit 1
+          fi
+          git cat-file blob "$ENTRY_OID" > "$RUNNER_TEMP/review-setup.sh"
+          bash "$RUNNER_TEMP/review-setup.sh"
 
       - name: Build review prompt
         id: build-prompt
         env:
-          PROMPT_FILE: ${{ matrix.prompt_file }}
+          PROMPT_BLOB: ${{ matrix.prompt_blob }}
           DIFF_PATHS_STR: ${{ matrix.diff_paths_str }}
           EXCLUDE_PATHS_STR: ${{ matrix.exclude_paths_str }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -218,7 +356,8 @@ jobs:
           COMMENT_HEADER="${REVIEW_MODEL}-${REVIEW_EFFORT} Code Review: [${HEAD_SHA:0:7}](${GITHUB_SERVER_URL}/${REPOSITORY}/commit/${HEAD_SHA})"
           git diff --name-only "$BASE_SHA...$HEAD_SHA" -- $DIFF_PATHS_STR $EXCLUDE_PATHS_STR > /tmp/scoped-files.txt
           {
-            cat "$PROMPT_FILE"
+            # The base commit's prompt_file, as checked by the changes job.
+            git cat-file blob "$PROMPT_BLOB"
             echo ""
             echo "---"
             echo ""
@@ -409,9 +548,11 @@ jobs:
             exit 1
           fi
 
+      # No git credential is left in the checkout for the reviewer to read; it needs none.
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch shared review instructions
         timeout-minutes: 1
@@ -440,33 +581,49 @@ jobs:
         timeout-minutes: 2
         env:
           SETUP_SCRIPT: ${{ inputs.setup_script }}
-        run: bash "$SETUP_SCRIPT"
-
-      - name: Inject OAuth Session
-        env:
-          CODEX_AUTH_DOT_JSON: ${{ secrets.CODEX_AUTH_DOT_JSON }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # The base branch's copy, like the agents config: a PR cannot change what runs here
+        # before the reviewer gets its credential.
         run: |
-          mkdir -p ~/.codex
-          printf '%s' "$CODEX_AUTH_DOT_JSON" > ~/.codex/auth.json
-          chmod 600 ~/.codex/auth.json
-          # Report the session's age, never its values. CI can't save a refreshed token back to
-          # the secret, and a refresh token works once: after the access token expires, the first
-          # run refreshes it and every later run fails until the secret is replaced.
-          exp=$(jq -r '.tokens.access_token // "" | split(".")[1] // ""' ~/.codex/auth.json 2>/dev/null \
-            | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' \
-            | base64 -d 2>/dev/null | jq -r '.exp // empty' 2>/dev/null || true)
-          refreshed=$(jq -r '.last_refresh // "unknown"' ~/.codex/auth.json 2>/dev/null || echo unknown)
-          if [ -z "$exp" ]; then
-            echo "::warning title=Codex session::CODEX_AUTH_DOT_JSON has no readable access token; replace the secret with a fresh auth.json."
-          elif [ "$exp" -le "$(date +%s)" ]; then
-            echo "::warning title=Codex session expired::The access token in CODEX_AUTH_DOT_JSON expired $(date -u -d "@$exp" +%FT%TZ) (last refresh $refreshed). This run will try its single-use refresh token; once one run has used it, every later run fails until the secret is replaced."
-          elif [ "$exp" -le "$(( $(date +%s) + 3*86400 ))" ]; then
-            echo "::warning title=Codex session expires soon::The access token in CODEX_AUTH_DOT_JSON expires $(date -u -d "@$exp" +%FT%TZ). Replace the secret before then."
+          # Same exact lookup as the changes job: a canonical path whose single tree entry matches.
+          tree_entry() {
+            local want list meta entry
+            ENTRY_TYPE="" ENTRY_MODE="" ENTRY_OID=""
+            # A control character (say, a trailing newline) would not survive the canonical path.
+            if [[ "$2" == *[[:cntrl:]]* ]]; then ENTRY_TYPE=other; return 0; fi
+            want=$(realpath -m -s --relative-to=. -- "$2")
+            list="$RUNNER_TEMP/ls-tree.out"
+            # A failed lookup (an unknown commit, say) stops the step rather than reading as absent.
+            if ! git --literal-pathspecs ls-tree -z "$1" -- "$want" > "$list"; then
+              echo "::error::git ls-tree failed for $1:$2"
+              exit 1
+            fi
+            [ -s "$list" ] || return 0
+            if [ "$(tr -cd '\0' < "$list" | wc -c)" -ne 1 ]; then ENTRY_TYPE=other; return 0; fi
+            IFS= read -r -d '' entry < "$list" || true
+            meta=${entry%%$'\t'*}
+            if [ "${entry#*$'\t'}" != "$want" ]; then ENTRY_TYPE=other; return 0; fi
+            read -r ENTRY_MODE ENTRY_TYPE ENTRY_OID <<< "$meta"
+          }
+          tree_entry "$BASE_SHA" "$SETUP_SCRIPT"
+          if [ -z "$ENTRY_TYPE" ]; then
+            tree_entry HEAD "$SETUP_SCRIPT"
+            if [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+              echo "::error::setup script not found: $SETUP_SCRIPT must be a regular file (not a symlink or directory)."
+              exit 1
+            fi
+            echo "::warning title=Setup script not on the base branch::$SETUP_SCRIPT is added by this PR; skipping setup. The base branch's copy runs, so it runs once merged."
+            exit 0
+          elif [ "$ENTRY_TYPE" != blob ] || { [ "$ENTRY_MODE" != 100644 ] && [ "$ENTRY_MODE" != 100755 ]; }; then
+            echo "::error::$SETUP_SCRIPT must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
+            exit 1
           fi
+          git cat-file blob "$ENTRY_OID" > "$RUNNER_TEMP/review-setup.sh"
+          bash "$RUNNER_TEMP/review-setup.sh"
 
       - name: Build review prompt
         env:
-          PROMPT_FILE: ${{ matrix.prompt_file }}
+          PROMPT_BLOB: ${{ matrix.prompt_blob }}
           DIFF_PATHS_STR: ${{ matrix.diff_paths_str }}
           EXCLUDE_PATHS_STR: ${{ matrix.exclude_paths_str }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -482,7 +639,8 @@ jobs:
           COMMENT_HEADER="${REVIEW_MODEL}-${REVIEW_EFFORT} Code Review: [${HEAD_SHA:0:7}](${GITHUB_SERVER_URL}/${REPOSITORY}/commit/${HEAD_SHA})"
           git diff --name-only "$BASE_SHA...$HEAD_SHA" -- $DIFF_PATHS_STR $EXCLUDE_PATHS_STR > /tmp/scoped-files.txt
           {
-            cat "$PROMPT_FILE"
+            # The base commit's prompt_file, as checked by the changes job.
+            git cat-file blob "$PROMPT_BLOB"
             echo ""
             echo "---"
             echo ""
@@ -506,6 +664,29 @@ jobs:
             echo ""
             cat "$RUNNER_TEMP/review-instructions.md"
           } > /tmp/prompt.txt
+
+      # The session goes on disk only now, after setup and prompt assembly, and is removed below.
+      - name: Inject OAuth Session
+        env:
+          CODEX_AUTH_DOT_JSON: ${{ secrets.CODEX_AUTH_DOT_JSON }}
+        run: |
+          mkdir -p ~/.codex
+          printf '%s' "$CODEX_AUTH_DOT_JSON" > ~/.codex/auth.json
+          chmod 600 ~/.codex/auth.json
+          # Report the session's age, never its values. CI can't save a refreshed token back to
+          # the secret, and a refresh token works once: after the access token expires, the first
+          # run refreshes it and every later run fails until the secret is replaced.
+          exp=$(jq -r '.tokens.access_token // "" | split(".")[1] // ""' ~/.codex/auth.json 2>/dev/null \
+            | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' \
+            | base64 -d 2>/dev/null | jq -r '.exp // empty' 2>/dev/null || true)
+          refreshed=$(jq -r '.last_refresh // "unknown"' ~/.codex/auth.json 2>/dev/null || echo unknown)
+          if [ -z "$exp" ]; then
+            echo "::warning title=Codex session::CODEX_AUTH_DOT_JSON has no readable access token; replace the secret with a fresh auth.json."
+          elif [ "$exp" -le "$(date +%s)" ]; then
+            echo "::warning title=Codex session expired::The access token in CODEX_AUTH_DOT_JSON expired $(date -u -d "@$exp" +%FT%TZ) (last refresh $refreshed). This run will try its single-use refresh token; once one run has used it, every later run fails until the secret is replaced."
+          elif [ "$exp" -le "$(( $(date +%s) + 3*86400 ))" ]; then
+            echo "::warning title=Codex session expires soon::The access token in CODEX_AUTH_DOT_JSON expires $(date -u -d "@$exp" +%FT%TZ). Replace the secret before then."
+          fi
 
       - name: Run Codex review
         id: codex-review
@@ -566,6 +747,11 @@ jobs:
             echo "$REASON"
             echo "CODEX_REASON_EOF"
           } >> "$GITHUB_OUTPUT"
+
+      # The run may have refreshed the session, so the file can hold a newer token than the secret.
+      - name: Remove Codex credentials
+        if: always()
+        run: rm -f ~/.codex/auth.json
 
       - name: Post review comment
         if: ${{ !cancelled() && steps.codex-review.outcome != 'skipped' }}
