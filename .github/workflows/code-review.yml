@@ -101,6 +101,7 @@ jobs:
           BLOCK_ON_SEVERITY: ${{ inputs.block_on_severity }}
           ENABLE_CLAUDE: ${{ inputs.enable_claude }}
           ENABLE_CODEX: ${{ inputs.enable_codex }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -138,10 +139,17 @@ jobs:
           # The config comes from the base commit, not the PR, so a PR cannot choose its own
           # reviewer instructions. A PR that adds the config skips review with a warning, or fails
           # when the severity gate is on, since a skipped job would pass a required check.
+          # Fork PRs are never reviewed (the reviewer jobs skip them), so the gate has nothing to
+          # enforce for them and only warns.
+          GATED=false
+          if [ "$BLOCK_ON_SEVERITY" = true ] && [ "$IS_FORK" != true ] \
+            && { [ "$ENABLE_CLAUDE" = true ] || [ "$ENABLE_CODEX" = true ]; }; then
+            GATED=true
+          fi
           if ! CONFIG_BLOB=$(regular_blob "$BASE_SHA" "$CONFIG_PATH"); then
             tree_entry "$BASE_SHA" "$CONFIG_PATH"
             if [ -z "$ENTRY_TYPE" ] && regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
-              if [ "$BLOCK_ON_SEVERITY" = true ] && { [ "$ENABLE_CLAUDE" = true ] || [ "$ENABLE_CODEX" = true ]; }; then
+              if [ "$GATED" = true ]; then
                 echo "::error title=Review config not on the base branch::$CONFIG_PATH is added by this PR. Reviews use the base branch's config, so this PR cannot be reviewed, and block_on_severity fails closed."
                 exit 1
               fi
@@ -152,6 +160,15 @@ jobs:
             fi
             echo "::error::config file not found: $CONFIG_PATH must be a regular file (not a symlink or directory) in the base commit ${BASE_SHA:0:7}."
             exit 1
+          fi
+          # A PR that removes the config (or makes it a symlink or directory) would leave every later
+          # PR without one, including the PR that restores it, which the onboarding gate then fails.
+          if ! regular_blob HEAD "$CONFIG_PATH" > /dev/null; then
+            if [ "$GATED" = true ]; then
+              echo "::error title=Review config removed::This PR removes $CONFIG_PATH or makes it something other than a regular file. Under block_on_severity that would fail every later PR, so it fails here instead."
+              exit 1
+            fi
+            echo "::warning title=Review config removed::This PR removes $CONFIG_PATH or makes it something other than a regular file. Once merged, later reviews fail until it is restored."
           fi
           CONFIG_FILE="$RUNNER_TEMP/review-agents.json"
           git cat-file blob "$CONFIG_BLOB" > "$CONFIG_FILE"

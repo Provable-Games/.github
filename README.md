@@ -160,9 +160,13 @@ review config and prompts.
    Once it merges, its changes apply to any review run whose base commit
    includes them, which can include later pushes to PRs that are already open.
    A PR that adds `review-agents.json` for the first time gets a warning and no
-   review, or fails under `block_on_severity`, which fails closed. The same
-   applies to a PR that adds a new agent: its scope is unreviewed until the
-   agent merges, so keep a catch-all agent if that matters. A config or
+   review, or fails under `block_on_severity`, which fails closed. A PR that
+   removes it, or turns it into a symlink or directory, warns, or fails under
+   `block_on_severity`. Fork PRs are never reviewed, so for them both cases only
+   warn. A PR that adds a new agent is different: its scope is unreviewed until
+   the agent merges, and if no agent on the base branch matches the PR's files,
+   both reviewers skip without a warning, even under `block_on_severity`. Keep a
+   catch-all agent if that matters. A config or
    selected prompt that exists on the base branch but is a symlink, directory
    or invalid path fails the whole review, not just that agent.
 
